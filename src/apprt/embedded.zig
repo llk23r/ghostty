@@ -16,6 +16,7 @@ const input = @import("../input.zig");
 const internal_os = @import("../os/main.zig");
 const renderer = @import("../renderer.zig");
 const terminal = @import("../terminal/main.zig");
+const termio = @import("../termio.zig");
 const CoreApp = @import("../App.zig");
 const CoreInspector = @import("../inspector/main.zig").Inspector;
 const CoreSurface = @import("../Surface.zig");
@@ -458,6 +459,10 @@ pub const Surface = struct {
     /// that getTitle works without the implementer needing to save it.
     title: ?[:0]const u8 = null,
 
+    /// When true, this surface operates in replay mode: no PTY is spawned,
+    /// and terminal data must be fed externally via ghostty_surface_feed_output().
+    replay_mode: bool = false,
+
     /// Surface initialization options.
     pub const Options = extern struct {
         /// The platform that this surface is being initialized for and
@@ -499,6 +504,10 @@ pub const Surface = struct {
 
         /// Context for the new surface
         context: apprt.surface.NewSurfaceContext = .window,
+
+        /// When true, create a replay surface that does not spawn a PTY.
+        /// Terminal data must be fed via ghostty_surface_feed_output().
+        replay_mode: bool = false,
     };
 
     pub fn init(self: *Surface, app: *App, opts: Options) !void {
@@ -513,6 +522,7 @@ pub const Surface = struct {
             },
             .size = .{ .width = 800, .height = 600 },
             .cursor_pos = .{ .x = -1, .y = -1 },
+            .replay_mode = opts.replay_mode,
         };
 
         // Add ourselves to the list of surfaces on the app.
@@ -2345,6 +2355,117 @@ pub const CAPI = struct {
     ) void {
         ptr.denyClipboardRequest(state);
     }
+
+    // --- Mission Canvas embedding extensions -------------------------------
+    // See the matching section in include/ghostty.h.
+
+    /// The visible screen as VT sequences that recreate it on another
+    /// terminal: text and styles, plus the state later output depends on
+    /// (cursor and pen, modes including the alternate screen, scrolling
+    /// region, tabstops, charsets). A replay surface fed a full reset (ESC c)
+    /// and then these bytes shows what this surface shows, and the live
+    /// output stream continues on top. This is how a viewer who joins late
+    /// sees the screen. The palette and pwd are left out: a viewer keeps its
+    /// own colors. Uses upstream's TerminalFormatter, the same way its
+    /// formatter benchmark does. `offset` receives the position in the output
+    /// stream the snapshot reflects: every tapped chunk whose offset is below
+    /// it is in the snapshot, every chunk at or above it is not. Free the
+    /// result with ghostty_surface_free_text.
+    export fn ghostty_surface_read_screen_vt(
+        surface: *Surface,
+        result: *Text,
+        offset: *u64,
+    ) bool {
+        const core_surface = &surface.core_surface;
+        core_surface.renderer_state.mutex.lockUncancelable(global.io());
+        defer core_surface.renderer_state.mutex.unlock(global.io());
+
+        const t = &core_surface.io.terminal;
+        const screen = t.screens.active;
+        const br = screen.pages.getBottomRight(.active) orelse return false;
+
+        var formatter: terminal.formatter.TerminalFormatter = .init(t, .{
+            .emit = .vt,
+            .unwrap = false,
+            .trim = false,
+        });
+        formatter.content = .{ .selection = terminal.Selection.init(
+            screen.pages.getTopLeft(.active),
+            br,
+            false,
+        ) };
+        formatter.extra = .all;
+        formatter.extra.palette = false;
+        formatter.extra.pwd = false;
+
+        var aw: std.Io.Writer.Allocating = .init(global.alloc());
+        defer aw.deinit();
+        formatter.format(&aw.writer) catch |err| {
+            log.warn("error formatting screen err={}", .{err});
+            return false;
+        };
+        const bytes = aw.toOwnedSliceSentinel(0) catch return false;
+        offset.* = core_surface.io.output_offset;
+        result.* = .{
+            .tl_px_x = -1,
+            .tl_px_y = -1,
+            .offset_start = 0,
+            .offset_len = 0,
+            .text = bytes.ptr,
+            .text_len = bytes.len,
+        };
+        return true;
+    }
+
+    /// Set a callback that receives raw PTY output bytes before parsing.
+    /// Invoked from the IO reader thread; the caller must handle thread
+    /// safety. Pass null to remove the callback.
+    ///
+    /// Ordering avoids a callback/userdata race: clear the callback, set
+    /// userdata, then publish the callback. The IO thread observes either
+    /// null (skips) or the new callback paired with its userdata.
+    export fn ghostty_surface_set_output_callback(
+        surface: *Surface,
+        callback: termio.Termio.OutputCallback,
+        userdata: ?*anyopaque,
+    ) void {
+        const io = &surface.core_surface.io;
+        @atomicStore(termio.Termio.OutputCallback, &io.output_callback, null, .release);
+        io.output_callback_userdata = userdata;
+        @atomicStore(termio.Termio.OutputCallback, &io.output_callback, callback, .release);
+    }
+
+    /// Feed raw terminal output bytes into a replay surface. The data is
+    /// copied and routed through the IO mailbox so the VT parser runs on
+    /// the IO thread, exactly like PTY output on a normal surface. The IO
+    /// mailbox is single-producer: call this from the same thread as the
+    /// rest of the surface API (the main thread).
+    export fn ghostty_surface_feed_output(
+        surface: *Surface,
+        data: [*]const u8,
+        len: usize,
+    ) void {
+        if (!surface.replay_mode) {
+            log.warn("ghostty_surface_feed_output called on non-replay surface", .{});
+            return;
+        }
+        if (len == 0) return;
+
+        const alloc = surface.core_surface.alloc;
+        const data_copy = alloc.dupe(u8, data[0..len]) catch |err| {
+            log.err("replay_data alloc failed err={}", .{err});
+            return;
+        };
+
+        surface.core_surface.io.queueMessage(.{
+            .replay_data = .{
+                .alloc = alloc,
+                .data = data_copy,
+            },
+        }, .unlocked);
+    }
+
+    // --- end Mission Canvas embedding extensions ---------------------------
 
     export fn ghostty_surface_inspector(ptr: *Surface) ?*Inspector {
         return ptr.initInspector() catch |err| {

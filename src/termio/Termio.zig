@@ -73,6 +73,26 @@ last_cursor_reset: ?std.Io.Timestamp = null,
 /// to keep track of any state or if its already been freed.
 thread_enter_state: ?*ThreadEnterState = null,
 
+/// Mission Canvas fork: optional tap invoked with raw PTY output bytes
+/// before they are fed to the terminal stream parser. Called from the read
+/// thread (exec backend) or the IO thread (replay backend via mailbox),
+/// OUTSIDE the renderer mutex. The callee owns its own thread safety.
+/// Read and written atomically; see ghostty_surface_set_output_callback.
+output_callback: OutputCallback = null,
+output_callback_userdata: ?*anyopaque = null,
+/// Mission Canvas fork: bytes of output parsed so far, the position in the
+/// output stream that the terminal state reflects. Advanced under the
+/// renderer mutex by the one thread that calls processOutput, which may
+/// therefore read it without the lock. Pairs a screen snapshot (read under
+/// the mutex) with a position in the tapped stream, so an embedder can
+/// stream a snapshot and then exactly the bytes after it.
+output_offset: u64 = 0,
+
+/// C ABI signature of the output tap (ghostty_surface_output_cb): userdata,
+/// bytes, length, and the offset of the first byte in this surface's output
+/// stream (see `output_offset`).
+pub const OutputCallback = ?*const fn (?*anyopaque, [*]const u8, usize, u64) callconv(.c) void;
+
 /// The state we need to keep around only until we enter the IO
 /// thread. Then we can throw it all away.
 const ThreadEnterState = struct {
@@ -703,11 +723,19 @@ pub fn focusGained(self: *Termio, td: *ThreadData, focused: bool) !void {
 /// call with pty data but it is also called by the read thread when using
 /// an exec subprocess.
 pub fn processOutput(self: *Termio, buf: []const u8) void {
+    // Invoke the output tap callback BEFORE acquiring the renderer mutex.
+    // This keeps allocations (data copy in the callback) outside the lock,
+    // avoiding latency on the rendering path during burst terminal output.
+    if (@atomicLoad(OutputCallback, &self.output_callback, .acquire)) |cb| {
+        if (buf.len > 0) cb(self.output_callback_userdata, buf.ptr, buf.len, self.output_offset);
+    }
+
     // We are modifying terminal state from here on out and we need
     // the lock to grab our read data.
     self.renderer_state.mutex.lockUncancelable(global.io());
     defer self.renderer_state.mutex.unlock(global.io());
     self.processOutputLocked(buf);
+    self.output_offset += buf.len;
 }
 
 /// Process output from readdata but the lock is already held.
