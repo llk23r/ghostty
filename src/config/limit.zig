@@ -49,6 +49,12 @@ pub fn Limit(comptime T: type, comptime default_value: T) type {
             return self.value;
         }
 
+        /// The limit for `ghostty_config_get`; unlimited is the maximum
+        /// value of the integer type.
+        pub fn cval(self: Self) T {
+            return self.value;
+        }
+
         /// Returns an independent copy of this value for Config cloning.
         pub fn clone(
             self: Self,

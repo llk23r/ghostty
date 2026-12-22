@@ -131,6 +131,21 @@ test "c_get: u8" {
     try testing.expectEqual(@as(f32, 24), cval);
 }
 
+test "c_get: limit" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var c = try Config.default(alloc);
+    defer c.deinit();
+    c.@"scrollback-limit-bytes" = .{ .value = 1234 };
+
+    var cval: usize = undefined;
+    try testing.expect(get(&c, .@"scrollback-limit-bytes", &cval));
+    try testing.expectEqual(@as(usize, 1234), cval);
+    try testing.expect(get(&c, .@"scrollback-limit-lines", &cval));
+    try testing.expectEqual(std.math.maxInt(usize), cval);
+}
+
 test "c_get: enum" {
     const testing = std.testing;
     const alloc = testing.allocator;
